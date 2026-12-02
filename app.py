@@ -1,132 +1,271 @@
-from pathlib import Path
-import io,json,hashlib,zipfile,sqlite3
-import streamlit as st
-import pandas as pd
+import os
+from datetime import datetime
 import joblib
-import battery_fast as core
-from scenario_eval import assess
-import cloud_store
+import numpy as np
+import pandas as pd
+import streamlit as st
+from sklearn.ensemble import RandomForestClassifier
 
-st.set_page_config(page_title='배터리 재사용 후보 평가',layout='wide')
-# 모든 데이터 로딩·업로드·조회보다 먼저 접근 제한
-import hmac
 try:
- expected_password = str(st.secrets['APP_PASSWORD'])
-except Exception:
- st.error('관리자가 비공개 설정에 APP_PASSWORD를 등록해야 합니다.')
- st.stop()
-if not expected_password or len(expected_password)<12:
- st.error('접근 비밀번호는 12자 이상으로 설정하세요.')
- st.stop()
-if not st.session_state.get('access_allowed',False):
- with st.form('access_gate'):
-  supplied_password=st.text_input('공유 접근 비밀번호',type='password')
-  login_clicked=st.form_submit_button('접속')
- if login_clicked:
-  if hmac.compare_digest(supplied_password.encode(),expected_password.encode()):
-   st.session_state['access_allowed']=True
-   st.rerun()
-  else:st.error('비밀번호가 맞지 않습니다.')
- st.stop()
-if st.sidebar.button('로그아웃'):
- st.session_state.clear()
- st.rerun()
-st.sidebar.caption('팀 공유 작업 공간: 접속자는 팀 전체 이력을 조회합니다. 개인정보·비밀 데이터는 입력하지 마세요.')
+    from supabase import create_client
+    SUPABASE_AVAILABLE = True
+except ImportError:
+    SUPABASE_AVAILABLE = False
 
-ROOT=Path(__file__).parent
-core.OUT=ROOT/'battery_app_results'; core.OUT.mkdir(exist_ok=True)
-st.title('배터리 ESS 재사용 후보 평가')
-st.warning('교육용 셀 수준 용량 선별입니다. 실제 ESS 적합성·안전성 인증이 아닙니다. 운용 조건은 교육용 가정이며 용량 예산만 비교합니다.')
-st.caption('NASA 초기 약 2 A 방전 600초 데이터에 한정. 출력·수명·절연·열적 안전성은 미평가합니다.')
+st.set_page_config(
+    page_title="재사용 배터리 목적별 등급 선별 시스템",
+    page_icon="🔋",
+    layout="wide",
+)
 
-st.sidebar.info('배포 버전은 관리자가 저장소에 올린 모델만 사용합니다. 모델 ZIP 업로드는 비활성화했습니다.')
+GRADE_LABELS = {0: "하 (Low)", 1: "중 (Mid)", 2: "상 (High)"}
+GRADE_COLORS = {0: "#D9534F", 1: "#F0AD4E", 2: "#1B5E20"}
+GRADE_DESC = {
+    0: "재사용 부적합 (저항 상승 또는 용량 저하 심화 → 재활용/폐기 권장)",
+    1: "조건부 재사용 가능 (경계 구간 → 추가 내부저항 정밀 점검 권고)",
+    2: "해당 ESS 용도 즉시 투입 적합 (우수 성능 유지)",
+}
 
-modelpath=core.OUT/'soh_model.joblib'
-if not modelpath.exists():
- st.info('관리자가 battery_app_results/soh_model.joblib 파일을 저장소에 추가해야 합니다.')
- st.stop()
-try:package=joblib.load(modelpath)
-except Exception as e:
- st.error('모델을 읽지 못했습니다. Colab과 로컬 scikit-learn 버전 차이일 수 있습니다. 오류를 전달해주세요: '+str(e));st.stop()
-with sqlite3.connect(core.OUT/'battery.db') as con:
- con.execute('CREATE TABLE IF NOT EXISTS evaluations (evaluation_id TEXT PRIMARY KEY, created_at TEXT, battery_name TEXT, mode TEXT, initial_capacity_ah REAL, current_capacity_ah REAL, soh_pct REAL, estimated_capacity_ah REAL, minimum_soh REAL, minimum_capacity_ah REAL, result TEXT, reasons TEXT, model_version TEXT, features_json TEXT)')
- con.execute('CREATE TABLE IF NOT EXISTS evaluation_policies (evaluation_id TEXT PRIMARY KEY, policy_id TEXT, policy_json TEXT)')
-st.caption('사용 중인 모델: '+str(package['version'])+' | 학습은 실행하지 않고 저장된 모델을 사용합니다.')
-t1,t2,t3=st.tabs(['입력·평가','이력·백업','모델 검증'])
-with t1:
- with st.form('evaluation'):
-  name=st.text_input('배터리 이름','테스트 배터리')
-  ref=st.number_input('초기 기준 용량 (Ah)',min_value=0.001,value=1.8,format='%.4f')
-  mode=st.selectbox('입력 방식',['현재 측정 용량 직접 입력','측정 CSV로 SOH 추정'])
-  current=st.number_input('현재 방전 용량 (Ah) — 직접 입력 방식에서만 사용',min_value=0.001,value=1.62,format='%.4f')
-  f=st.file_uploader('측정 CSV — CSV 방식에서만 사용',type=['csv'])
-  st.caption('필수 열: time_s, voltage_v, current_a, temperature_c. 방전 전류는 음수, 초기 600초 구간이 필요합니다.')
-  load_a=st.number_input('가상 셀당 요구 전류 (A)',min_value=0.01,value=1.0)
-  hours=st.number_input('가상 공급 시간 (시간)',min_value=0.01,value=1.0)
-  usable_pct=st.number_input('사용 가능 용량 비율 (%)',min_value=1.,max_value=100.,value=80.)
-  st.caption('비율은 SOC 운용 폭·여유분을 단순 표현한 가정이며 SOH나 에너지 효율이 아닙니다. 필요 용량 = 전류 × 시간 ÷ (비율/100).')
-  submit=st.form_submit_button('분석하고 DB에 저장')
- if submit:
-  try:
-   df=None
-   if mode.startswith('측정 CSV'):
-    if f is None:raise ValueError('측정 CSV 파일을 선택하세요.')
-    df=pd.read_csv(f)
-   rec,policy=assess(package,name,ref,load_a,hours,usable_pct/100,current=current if df is None else None,df=df)
-   st.session_state['last_policy']=policy
-   st.session_state['last_result']=rec
-   st.session_state['last_df']=df
-   try:
-    cloud_store.save(st.secrets,rec,policy)
-    st.success('로컬 DB와 Supabase 저장 완료')
-    st.session_state['cloud_pending']=False
-   except Exception as cloud_error:
-    st.session_state['cloud_pending']=True
-    st.warning('로컬 저장은 완료했습니다. 외부 DB 저장은 실패했습니다: '+str(cloud_error))
-  except Exception as e:st.error(str(e))
- if 'last_result' in st.session_state:
-  rec=st.session_state['last_result'];st.subheader(rec['result'])
-  a,b=st.columns(2);a.metric('SOH',f"{rec['soh_pct']:.2f}%");b.metric('현재 용량 (측정 또는 추정)',f"{rec['estimated_capacity_ah']:.3f} Ah")
-  st.write('산출 방식: '+rec['mode']);st.write(rec['reasons'])
-  policy=st.session_state.get('last_policy',{})
-  if policy:
-   st.metric('시나리오 필요 셀 용량',f"{policy['required_cell_capacity_ah']:.3f} Ah")
-   st.write(f"가용 전하량: {policy['available_charge_ah']:.3f} Ah / 단순 환산 공급 시간: {policy['estimated_duration_h']:.2f} 시간")
-   st.json(policy)
-  df=st.session_state.get('last_df')
-  if df is not None:
-   for col in ['voltage_v','current_a','temperature_c']:
-    st.line_chart(df.set_index('time_s')[[col]])
-with t2:
- st.subheader('Supabase 연결')
- st.caption('팀 공유 이력입니다. 같은 비밀번호를 사용하는 접속자는 전체 팀 이력을 조회할 수 있습니다.')
- if st.button('외부 DB 연결 확인·최근 100건 조회'):
-  try:
-   remote=cloud_store.recent(st.secrets)
-   st.success('외부 DB 연결 성공: '+str(len(remote))+'건 조회')
-   st.dataframe(pd.DataFrame(remote),use_container_width=True)
-   st.download_button('외부 DB 최근 100건 CSV',pd.DataFrame(remote).to_csv(index=False).encode('utf-8-sig'),'cloud_history.csv')
-  except Exception as cloud_error:
-   st.error(str(cloud_error))
- if st.session_state.get('cloud_pending',False) and st.button('마지막 평가 외부 저장 재시도'):
-  try:
-   cloud_store.save(st.secrets,st.session_state['last_result'],st.session_state['last_policy'])
-   st.session_state['cloud_pending']=False
-   st.success('외부 저장 완료')
-  except Exception as cloud_error:st.error(str(cloud_error))
- st.caption('아래 표·백업은 기존 로컬 SQLite입니다. 외부 DB의 과거 이력을 자동 가져오지는 않습니다.')
- with sqlite3.connect(core.OUT/'battery.db') as con:
-  history=pd.read_sql_query('SELECT * FROM evaluations ORDER BY created_at DESC',con)
- st.dataframe(history,use_container_width=True)
- with sqlite3.connect(core.OUT/'battery.db') as con:
-  policies=pd.read_sql_query('SELECT * FROM evaluation_policies',con)
- st.caption('기존 이력은 당시 규칙 그대로 보존됩니다. 새 평가 기준 상세:')
- st.dataframe(policies,use_container_width=True)
- st.download_button('이력 CSV 다운로드',history.to_csv(index=False).encode('utf-8-sig'),'evaluation_history.csv')
- st.caption('배포 서버의 로컬 이력은 임시입니다. 영구 이력은 위 Supabase 조회에서 확인하세요.')
-with t3:
- p=core.OUT/'B0018_independent_test.csv'
- if p.exists():
-  test=pd.read_csv(p);st.caption('저장된 B0018 개발 검증 결과입니다. 현재 모델과 일치 여부를 확인하세요. 최종 독립 외부검증은 아닙니다.')
-  st.line_chart(test.set_index('discharge_index')[['actual_soh_pct','predicted_soh_pct']]);st.dataframe(test)
- else:st.info('3단계의 B0018_independent_test.csv를 포함하는 결과 ZIP을 가져오세요.')
+FEATS_PEAK = ["rpt_1C_discharge_capacity", "rpt_1C_discharge_energy", "v_1c"]
+FEATS_SOLAR = ["rpt_0.2C_discharge_capacity", "rpt_0.2C_discharge_energy", "v_02c"]
+
+
+@st.cache_resource
+def load_models():
+    """저장된 .pkl 모델을 불러오고, 환경(sklearn 버전) 차이 시 train_85_data.csv로 자동 재학습합니다."""
+    rf_peak, rf_solar = None, None
+    try:
+        if os.path.exists("rf_peak_1c.pkl") and os.path.exists("rf_solar_02c.pkl"):
+            rf_peak = joblib.load("rf_peak_1c.pkl")
+            rf_solar = joblib.load("rf_solar_02c.pkl")
+            # Quick smoke test
+            rf_peak.predict_proba(np.array([[4.0, 14.0, 3.5]]))
+            rf_solar.predict_proba(np.array([[4.2, 15.0, 3.6]]))
+            return rf_peak, rf_solar, "pkl"
+    except Exception:
+        pass
+
+    train_df = pd.read_csv("train_85_data.csv")
+    rf_peak = RandomForestClassifier(n_estimators=100, random_state=42)
+    rf_peak.fit(train_df[FEATS_PEAK], train_df["y_Peak"])
+
+    rf_solar = RandomForestClassifier(n_estimators=100, random_state=42)
+    rf_solar.fit(train_df[FEATS_SOLAR], train_df["y_Solar"])
+    return rf_peak, rf_solar, "csv_fallback"
+
+
+@st.cache_data
+def load_samples():
+    if os.path.exists("ext_104_samples.csv"):
+        return pd.read_csv("ext_104_samples.csv")
+    return pd.DataFrame()
+
+
+def get_supabase_client():
+    if not SUPABASE_AVAILABLE:
+        return None
+    try:
+        url = st.secrets.get("SUPABASE_URL", "")
+        key = st.secrets.get("SUPABASE_KEY", "")
+        if url and key:
+            return create_client(url, key)
+    except Exception:
+        pass
+    return None
+
+
+rf_peak, rf_solar, model_source = load_models()
+samples_df = load_samples()
+sb_client = get_supabase_client()
+
+# ---------------------------------------------------------
+# Header
+# ---------------------------------------------------------
+st.title("🔋 21700 NCA 재사용 배터리 목적별 등급 선별 시스템")
+st.caption(
+    "목적별 3축 평가 인덱스(에너지·고전류·방전저항) 기준 학습 | 단일 방전(1C / 0.2C) 기반 Random Forest 예측 | "
+    "MATR 학습 85셀 / 외부 검증 104셀 (정확도 94.4~94.6%, Macro-AUC 0.992~0.994)"
+)
+
+# ---------------------------------------------------------
+# Sidebar: Purpose & Input Controls
+# ---------------------------------------------------------
+with st.sidebar:
+    st.header("1. 운용 목적 및 입력 설정")
+    purpose = st.radio(
+        "ESS 운용 시나리오 선택",
+        ["피크저감 (1C 단독 방전)", "태양광 시간 이동 (0.2C 단독 방전)"],
+        index=0,
+    )
+    is_peak = purpose.startswith("피크저감")
+
+    st.divider()
+    input_mode = st.radio("데이터 입력 방식", ["외부 검증 104셀 샘플 불러오기", "현장 측정값 직접 입력"])
+
+    selected_row = None
+    if input_mode == "외부 검증 104셀 샘플 불러오기" and not samples_df.empty:
+        grade_col = "y_Peak" if is_peak else "y_Solar"
+        options = [
+            f"셀 {r['cell']} (진단 #{int(r['diag_pos'])} | 3축 기준: {GRADE_LABELS[int(r[grade_col])]})"
+            for _, r in samples_df.iterrows()
+        ]
+        sel_idx = st.selectbox("미학습 외부 검증 셀 선택", range(len(options)), format_func=lambda i: options[i])
+        selected_row = samples_df.iloc[sel_idx]
+        default_cell_id = str(selected_row["cell"])
+        if is_peak:
+            default_q = float(selected_row["rpt_1C_discharge_capacity"])
+            default_e = float(selected_row["rpt_1C_discharge_energy"])
+        else:
+            default_q = float(selected_row["rpt_0.2C_discharge_capacity"])
+            default_e = float(selected_row["rpt_0.2C_discharge_energy"])
+    else:
+        default_cell_id = "TEST-CELL-001"
+        default_q = 4.20 if is_peak else 4.45
+        default_e = 14.90 if is_peak else 16.10
+
+    st.subheader("2. 단일 방전 측정값")
+    cell_id = st.text_input("배터리 셀 ID", value=default_cell_id)
+    crate_label = "1C" if is_peak else "0.2C"
+    q_val = st.number_input(f"{crate_label} 방전용량 Q (Ah)", min_value=0.10, max_value=6.00, value=round(default_q, 4), step=0.05, format="%.4f")
+    e_val = st.number_input(f"{crate_label} 방전에너지 E (Wh)", min_value=0.10, max_value=25.00, value=round(default_e, 4), step=0.10, format="%.4f")
+    v_avg = e_val / q_val if q_val > 0 else 0.0
+    st.metric(f"{crate_label} 평균전압 V_avg = E / Q", f"{v_avg:.4f} V")
+
+    st.divider()
+    if sb_client is not None:
+        st.success("Supabase DB 연결됨")
+    else:
+        st.info("Supabase 미연결 (로컬 시연 모드)")
+
+# ---------------------------------------------------------
+# Inference
+# ---------------------------------------------------------
+if is_peak:
+    model = rf_peak
+    feat_cols = FEATS_PEAK
+    weights_txt = "에너지 0.25 · 고전류 0.35 · 방전저항 0.40"
+    cutoffs_txt = "하 < 83.68점 | 중 83.68~101.80점 | 상 ≥ 101.80점"
+    ext_acc_txt, ext_auc_txt = "94.42%", "0.9943"
+else:
+    model = rf_solar
+    feat_cols = FEATS_SOLAR
+    weights_txt = "에너지 0.60 · 고전류 0.15 · 방전저항 0.25"
+    cutoffs_txt = "하 < 89.64점 | 중 89.64~107.03점 | 상 ≥ 107.03점"
+    ext_acc_txt, ext_auc_txt = "94.57%", "0.9925"
+
+X_in = pd.DataFrame([[q_val, e_val, v_avg]], columns=feat_cols)
+probs = model.predict_proba(X_in)[0]
+pred_class = int(np.argmax(probs))
+confidence = float(np.max(probs))
+is_boundary = (confidence < 0.75) or (pred_class == 1)
+
+# ---------------------------------------------------------
+# Main Dashboard: Top KPI Cards
+# ---------------------------------------------------------
+c1, c2, c3, c4 = st.columns(4)
+with c1:
+    st.markdown(
+        f"""
+        <div style="padding:14px 16px; border-radius:10px; background:{GRADE_COLORS[pred_class]}18; border-left:6px solid {GRADE_COLORS[pred_class]};">
+            <div style="font-size:13px; color:#555;">최종 예측 등급 ({crate_label} RF)</div>
+            <div style="font-size:28px; font-weight:800; color:{GRADE_COLORS[pred_class]};">{GRADE_LABELS[pred_class]}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+with c2:
+    st.metric("예측 신뢰도 (최대 확률)", f"{confidence*100:.1f}%")
+with c3:
+    st.metric("모델 외부 검증 성능 (104셀)", f"{ext_acc_txt}", f"Macro-AUC {ext_auc_txt}")
+with c4:
+    if selected_row is not None:
+        true_col = "y_Peak" if is_peak else "y_Solar"
+        idx_col = "Index_Peak" if is_peak else "Index_Solar"
+        true_grade = int(selected_row[true_col])
+        true_idx = float(selected_row[idx_col])
+        match_txt = "일치" if true_grade == pred_class else "경계 차이"
+        st.metric("실제 3축 기준 등급 (검증용)", GRADE_LABELS[true_grade], f"{true_idx:.1f}점 ({match_txt})")
+    else:
+        st.metric("추가 정밀진단 필요 여부", "권고" if is_boundary else "불필요")
+
+if is_boundary:
+    st.warning(f"⚠️ **판정 가이드:** {GRADE_DESC[pred_class]} (예측 신뢰도 {confidence*100:.1f}% — 등급 경계 구간이므로 추가 방전저항 점검을 권장합니다.)")
+elif pred_class == 2:
+    st.success(f"✅ **판정 가이드:** {GRADE_DESC[pred_class]}")
+else:
+    st.error(f"🛑 **판정 가이드:** {GRADE_DESC[pred_class]}")
+
+# ---------------------------------------------------------
+# Middle Section: Probability Chart & Reference Spec
+# ---------------------------------------------------------
+left_col, right_col = st.columns([1.25, 1.0])
+
+with left_col:
+    st.subheader("📊 등급별 예측 확률 분포 (Random Forest)")
+    prob_df = pd.DataFrame({
+        "등급": ["하 (Low)", "중 (Mid)", "상 (High)"],
+        "예측 확률 (%)": [round(probs[0]*100, 2), round(probs[1]*100, 2), round(probs[2]*100, 2)],
+    }).set_index("등급")
+    st.bar_chart(prob_df, height=260)
+
+with right_col:
+    st.subheader("📋 적용된 3축 인덱스 기준 요약")
+    st.markdown(
+        f"""
+        * **선택 시나리오:** {purpose}
+        * **3축 가중치 기준:** {weights_txt}
+        * **학습군 3분위 등급 경계:** {cutoffs_txt}
+        * **입력 변수 (3개):** {crate_label} 용량 `{q_val:.4f} Ah`, 에너지 `{e_val:.4f} Wh`, 평균전압 `{v_avg:.4f} V`
+        * **안전성 검증 (외부 104셀):** `상 ↔ 하` 치명적 오분류 **0건 (0.0%)**
+        """
+    )
+
+    if st.button("💾 현재 판정 결과 Supabase DB 저장", type="primary", use_container_width=True):
+        record = {
+            "cell_id": cell_id,
+            "purpose": "peak_shaving" if is_peak else "solar_shifting",
+            "c_rate": crate_label,
+            "discharge_capacity": round(q_val, 4),
+            "discharge_energy": round(e_val, 4),
+            "avg_voltage": round(v_avg, 4),
+            "predicted_grade": GRADE_LABELS[pred_class],
+            "prob_low": round(float(probs[0]), 4),
+            "prob_mid": round(float(probs[1]), 4),
+            "prob_high": round(float(probs[2]), 4),
+            "boundary_alert": bool(is_boundary),
+        }
+        if sb_client is not None:
+            try:
+                sb_client.table("battery_screening_logs").insert(record).execute()
+                st.success(f"셀 `{cell_id}` 진단 결과가 Supabase에 저장되었습니다.")
+            except Exception as e:
+                st.error(f"DB 저장 실패: {e}")
+        else:
+            if "local_logs" not in st.session_state:
+                st.session_state["local_logs"] = []
+            record["created_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            st.session_state["local_logs"].insert(0, record)
+            st.info("Supabase Secrets 미설정 상태이므로 임시 세션 이력에 저장되었습니다.")
+
+# ---------------------------------------------------------
+# Bottom Section: Screening History Log (Supabase / Local)
+# ---------------------------------------------------------
+st.divider()
+st.subheader("🗂️ 최근 배터리 선별 이력 (Supabase DB 연동)")
+
+if sb_client is not None:
+    try:
+        res = sb_client.table("battery_screening_logs").select("*").order("created_at", desc=True).limit(15).execute()
+        if res.data:
+            log_df = pd.DataFrame(res.data)
+            show_cols = [c for c in ["created_at", "cell_id", "purpose", "c_rate", "discharge_capacity", "discharge_energy", "avg_voltage", "predicted_grade", "boundary_alert"] if c in log_df.columns]
+            st.dataframe(log_df[show_cols], use_container_width=True, hide_index=True)
+        else:
+            st.caption("아직 저장된 진단 이력이 없습니다. 위 버튼을 눌러 첫 이력을 저장해 보세요.")
+    except Exception as e:
+        st.warning(f"이력 조회 오류 (테이블 생성 여부를 확인하세요): {e}")
+else:
+    if st.session_state.get("local_logs"):
+        st.dataframe(pd.DataFrame(st.session_state["local_logs"]), use_container_width=True, hide_index=True)
+    else:
+        st.caption("Supabase Secrets를 연결하면 DB에 영구 저장되며, 현재는 상단 저장 버튼을 눌러 임시 이력을 확인할 수 있습니다.")
