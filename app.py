@@ -21,10 +21,19 @@ st.set_page_config(
 GRADE_LABELS = {0: "하 (Low)", 1: "중 (Mid)", 2: "상 (High)"}
 GRADE_COLORS = {0: "#D9534F", 1: "#F0AD4E", 2: "#1B5E20"}
 GRADE_DESC = {
-    0: "재사용 부적합 (저항 상승 또는 용량 저하 심화 → 재활용/폐기 권장)",
-    1: "조건부 재사용 가능 (경계 구간 → 추가 내부저항 정밀 점검 권고)",
-    2: "해당 ESS 용도 즉시 투입 적합 (우수 성능 유지)",
+    0: "해당 활용 목적에 대한 낮은 우선순위 (용량 저하 또는 저항 상승 경향 — 정밀 재평가 또는 타 용도 검토 권장)",
+    1: "추가 정밀진단 권장 (등급 경계 구간 — 추가 방전저항 정밀 점검 권장)",
+    2: "해당 활용 목적에 대한 우선 선별 후보 (상대적 성능 상위군)",
 }
+PRIORITY_LABELS = {
+    0: "낮은 우선순위",
+    1: "추가 정밀진단 권장",
+    2: "우선 선별 후보",
+}
+COMMON_SAFETY_NOTICE = (
+    "본 시스템은 단일 방전 기반의 상대적 성능을 평가하는 선별 도구이며, "
+    "실제 재사용 적용 전 별도의 안전성 점검(UL 1974 등)이 반드시 필요합니다."
+)
 
 FEATS_PEAK = ["rpt_1C_discharge_capacity", "rpt_1C_discharge_energy", "v_1c"]
 FEATS_SOLAR = ["rpt_0.2C_discharge_capacity", "rpt_0.2C_discharge_energy", "v_02c"]
@@ -38,7 +47,6 @@ def load_models():
         if os.path.exists("rf_peak_1c.pkl") and os.path.exists("rf_solar_02c.pkl"):
             rf_peak = joblib.load("rf_peak_1c.pkl")
             rf_solar = joblib.load("rf_solar_02c.pkl")
-            # Quick smoke test
             rf_peak.predict_proba(np.array([[4.0, 14.0, 3.5]]))
             rf_solar.predict_proba(np.array([[4.2, 15.0, 3.6]]))
             return rf_peak, rf_solar, "pkl"
@@ -126,8 +134,22 @@ with st.sidebar:
     st.subheader("2. 단일 방전 측정값")
     cell_id = st.text_input("배터리 셀 ID", value=default_cell_id)
     crate_label = "1C" if is_peak else "0.2C"
-    q_val = st.number_input(f"{crate_label} 방전용량 Q (Ah)", min_value=0.10, max_value=6.00, value=round(default_q, 4), step=0.05, format="%.4f")
-    e_val = st.number_input(f"{crate_label} 방전에너지 E (Wh)", min_value=0.10, max_value=25.00, value=round(default_e, 4), step=0.10, format="%.4f")
+    q_val = st.number_input(
+        f"{crate_label} 방전용량 Q (Ah)",
+        min_value=0.10,
+        max_value=6.00,
+        value=round(default_q, 4),
+        step=0.05,
+        format="%.4f",
+    )
+    e_val = st.number_input(
+        f"{crate_label} 방전에너지 E (Wh)",
+        min_value=0.10,
+        max_value=25.00,
+        value=round(default_e, 4),
+        step=0.10,
+        format="%.4f",
+    )
     v_avg = e_val / q_val if q_val > 0 else 0.0
     st.metric(f"{crate_label} 평균전압 V_avg = E / Q", f"{v_avg:.4f} V")
 
@@ -186,14 +208,22 @@ with c4:
         match_txt = "일치" if true_grade == pred_class else "경계 차이"
         st.metric("실제 3축 기준 등급 (검증용)", GRADE_LABELS[true_grade], f"{true_idx:.1f}점 ({match_txt})")
     else:
-        st.metric("추가 정밀진단 필요 여부", "권고" if is_boundary else "불필요")
+        rec_label = "추가 정밀진단 권장" if is_boundary else PRIORITY_LABELS[pred_class]
+        st.metric("선별 권고 구분", rec_label, "상대 성능 평가 기준")
 
+# 등급별 판정 가이드 배너
 if is_boundary:
-    st.warning(f"⚠️ **판정 가이드:** {GRADE_DESC[pred_class]} (예측 신뢰도 {confidence*100:.1f}% — 등급 경계 구간이므로 추가 방전저항 점검을 권장합니다.)")
+    st.warning(
+        f"⚠️ **판정 가이드:** {GRADE_DESC[pred_class]} "
+        f"(예측 신뢰도 {confidence*100:.1f}% — 등급 경계 구간이므로 추가 방전저항 정밀진단을 권장합니다.)"
+    )
 elif pred_class == 2:
     st.success(f"✅ **판정 가이드:** {GRADE_DESC[pred_class]}")
 else:
-    st.error(f"🛑 **판정 가이드:** {GRADE_DESC[pred_class]}")
+    st.error(f"🔻 **판정 가이드:** {GRADE_DESC[pred_class]}")
+
+# 전 등급 공통 안전성 점검 안내
+st.info(f"ℹ️ **공통 안내:** {COMMON_SAFETY_NOTICE}")
 
 # ---------------------------------------------------------
 # Middle Section: Probability Chart & Reference Spec
@@ -204,7 +234,7 @@ with left_col:
     st.subheader("📊 등급별 예측 확률 분포 (Random Forest)")
     prob_df = pd.DataFrame({
         "등급": ["하 (Low)", "중 (Mid)", "상 (High)"],
-        "예측 확률 (%)": [round(probs[0]*100, 2), round(probs[1]*100, 2), round(probs[2]*100, 2)],
+        "예측 확률 (%)": [round(probs[0] * 100, 2), round(probs[1] * 100, 2), round(probs[2] * 100, 2)],
     }).set_index("등급")
     st.bar_chart(prob_df, height=260)
 
@@ -212,11 +242,11 @@ with right_col:
     st.subheader("📋 적용된 3축 인덱스 기준 요약")
     st.markdown(
         f"""
-        * **선택 시나리오:** {purpose}
-        * **3축 가중치 기준:** {weights_txt}
-        * **학습군 3분위 등급 경계:** {cutoffs_txt}
-        * **입력 변수 (3개):** {crate_label} 용량 `{q_val:.4f} Ah`, 에너지 `{e_val:.4f} Wh`, 평균전압 `{v_avg:.4f} V`
-        * **안전성 검증 (외부 104셀):** `상 ↔ 하` 치명적 오분류 **0건 (0.0%)**
+- **선택 시나리오:** {purpose}
+- **3축 가중치 기준:** {weights_txt}
+- **학습군 3분위 등급 경계:** {cutoffs_txt}
+- **입력 변수 (3개):** {crate_label} 용량 `{q_val:.4f} Ah`, 에너지 `{e_val:.4f} Wh`, 평균전압 `{v_avg:.4f} V`
+- **분류 신뢰성 검증 (외부 104셀):** `상 ↔ 하` 극단 오분류 **0건 (0.0%)**
         """
     )
 
@@ -253,12 +283,27 @@ with right_col:
 st.divider()
 st.subheader("🗂️ 최근 배터리 선별 이력 (Supabase DB 연동)")
 
+DISPLAY_COLS = [
+    "created_at",
+    "cell_id",
+    "purpose",
+    "c_rate",
+    "discharge_capacity",
+    "discharge_energy",
+    "avg_voltage",
+    "predicted_grade",
+    "prob_low",
+    "prob_mid",
+    "prob_high",
+    "boundary_alert",
+]
+
 if sb_client is not None:
     try:
         res = sb_client.table("battery_screening_logs").select("*").order("created_at", desc=True).limit(15).execute()
         if res.data:
             log_df = pd.DataFrame(res.data)
-            show_cols = [c for c in ["created_at", "cell_id", "purpose", "c_rate", "discharge_capacity", "discharge_energy", "avg_voltage", "predicted_grade", "boundary_alert"] if c in log_df.columns]
+            show_cols = [c for c in DISPLAY_COLS if c in log_df.columns]
             st.dataframe(log_df[show_cols], use_container_width=True, hide_index=True)
         else:
             st.caption("아직 저장된 진단 이력이 없습니다. 위 버튼을 눌러 첫 이력을 저장해 보세요.")
@@ -266,6 +311,8 @@ if sb_client is not None:
         st.warning(f"이력 조회 오류 (테이블 생성 여부를 확인하세요): {e}")
 else:
     if st.session_state.get("local_logs"):
-        st.dataframe(pd.DataFrame(st.session_state["local_logs"]), use_container_width=True, hide_index=True)
+        local_df = pd.DataFrame(st.session_state["local_logs"])
+        show_cols = [c for c in DISPLAY_COLS if c in local_df.columns]
+        st.dataframe(local_df[show_cols], use_container_width=True, hide_index=True)
     else:
         st.caption("Supabase Secrets를 연결하면 DB에 영구 저장되며, 현재는 상단 저장 버튼을 눌러 임시 이력을 확인할 수 있습니다.")
